@@ -1,0 +1,28 @@
+{
+  "name": "docscan 시험판",
+  "short_name": "docscan 시험",
+  "description": "폰 브라우저 안에서 무음 촬영·자동 보정·PDF 생성 후 iCloud Drive에 바로 저장하는 로컬 스캐너",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
