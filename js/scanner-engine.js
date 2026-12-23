@@ -2148,8 +2148,18 @@
       ? [0, 1, 2, 3].map((i) => ({ x: coords[i * 2] * srcW, y: coords[i * 2 + 1] * srcH }))
       : null;
     const primary = validateMlOnFrame(cv, mat, local, prob, frame);
-    if (!primary.local || !heatmap) return primary;
+    if (!heatmap) return primary;
     try {
+      // 종이 점수는 밝은 책상 위 흰 종이를 자주 버린다. 그때 보조 모델도 같은 문서를 찾으면 보조 모델 모서리를 쓴다.
+      if (!primary.local) {
+        if (primary.gate.reason !== 'not_paper' || prob < 0.9) return primary;
+        const found = decodeDocAlignerHeatmap(cv, heatmap, mat.cols, mat.rows);
+        if (!found) return primary;
+        const candidate = found.map((p) => ({ x: p.x / scale, y: p.y / scale }));
+        const gate = analyzeMlQuad(candidate, srcW, srcH, prob);
+        if (!gate.ok || quadIoU(local, candidate) < 0.6) return primary;
+        return { ...primary, local: candidate, gate };
+      }
       const corners = decodeDocAlignerHeatmap(cv, heatmap, mat.cols, mat.rows);
       if (!corners) return primary;
       const candidate = corners.map((p) => ({ x: p.x / scale, y: p.y / scale }));

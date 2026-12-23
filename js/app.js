@@ -593,14 +593,14 @@
           : '준비됨';
     const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · T1 ML`;
+      cvStatus.textContent = `${phaseLabel} · T2 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · T1' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · T2' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · T1 기본`;
+      cvStatus.textContent = `${phaseLabel} · T2 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -726,9 +726,10 @@
       markMlFailed(err && err.message);
       return;
     }
+    // 첫 실행은 내려받기만 8초를 넘길 수 있다. 그동안은 기본 방식으로 찾고, 모델이 준비되면 바꾼다.
     const loadTimeout = setTimeout(() => {
       if (!ml.ready) markMlFailed('모델 준비 시간 초과');
-    }, 8000);
+    }, 120000);
     ml.worker.onerror = (ev) => {
       clearTimeout(loadTimeout);
       markMlFailed((ev && ev.message) || '워커 오류');
