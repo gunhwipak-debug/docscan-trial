@@ -1313,6 +1313,33 @@
     }
   }
 
+  // 휴대폰 기본 카메라(환산 24~26mm)의 초점거리 / 사진 긴 변. 사각형만으로 구하면 정면 촬영에서 값이 튄다.
+  const PHONE_FOCAL = 0.72;
+  const A4_RATIO = 297 / 210;
+
+  /**
+   * 원근으로 찌그러진 네 모서리에서 종이의 실제 세로/가로 비율을 구한다 (Zhang & He, "Whiteboard It!" 2002).
+   * A4에 가까우면 A4로 맞춘다. 사진 전체를 쓰거나 결과가 미덥지 않으면 null (변 길이 비율을 그대로 쓴다).
+   */
+  function estimatePaperRatio(ordered, imgW, imgH) {
+    const [tl, tr, br, bl] = ordered;
+    const naive = Math.max(dist(tl, bl), dist(tr, br)) / Math.max(dist(tl, tr), dist(bl, br));
+    if (quadArea(ordered) >= imgW * imgH * 0.985) return null;
+    const f = PHONE_FOCAL * Math.max(imgW, imgH);
+    const ray = (p) => [(p.x - imgW / 2) / f, (p.y - imgH / 2) / f, 1];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const [m1, m2, m4, m3] = [ray(tl), ray(tr), ray(br), ray(bl)];
+    const k2 = dot(cross(m1, m4), m3) / dot(cross(m2, m4), m3);
+    const k3 = dot(cross(m1, m4), m2) / dot(cross(m3, m4), m2);
+    const across = m2.map((v, i) => k2 * v - m1[i]);
+    const down = m3.map((v, i) => k3 * v - m1[i]);
+    const ratio = Math.sqrt(dot(down, down) / dot(across, across));
+    if (!Number.isFinite(ratio) || Math.abs(Math.log(ratio / naive)) > 0.35) return null;
+    for (const paper of [A4_RATIO, 1 / A4_RATIO]) if (Math.abs(ratio / paper - 1) < 0.035) return paper;
+    return ratio;
+  }
+
   /**
    * 4꼭짓점으로 원근 보정(호모그래피)을 수행하고 새 cv.Mat(RGBA)을 반환한다.
    * 호출자가 반환된 Mat을 .delete() 해야 한다.
@@ -1334,11 +1361,18 @@
     let outW = Math.max(100, Math.round(Math.max(widthTop, widthBottom)));
     let outH = Math.max(100, Math.round(Math.max(heightLeft, heightRight)));
 
+    // 기울여 찍으면 변의 길이만으로는 종이가 납작하거나 길쭉해진다. 실제 비율로 되돌리되 해상도는 줄이지 않는다.
+    const ratio = estimatePaperRatio(ordered, srcMat.cols, srcMat.rows);
+    if (ratio) {
+      outH = Math.round(Math.max(outH, outW * ratio));
+      outW = Math.round(outH / ratio);
+    }
+
     const maxSide = Math.max(outW, outH);
     if (maxSide > maxOutputDim) {
-      const ratio = maxOutputDim / maxSide;
-      outW = Math.round(outW * ratio);
-      outH = Math.round(outH * ratio);
+      const shrink = maxOutputDim / maxSide;
+      outW = Math.round(outW * shrink);
+      outH = Math.round(outH * shrink);
     }
 
     const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
@@ -1464,6 +1498,28 @@
     }
   }
 
+  /** 종이 바탕의 잡음 크기: 밝은 점에서 이웃 점과의 차이(중앙값)로 잰다. 글자 획은 밝기 조건으로 빠진다. */
+  function paperNoise(rgbMat) {
+    const { data, cols, rows } = rgbMat;
+    const hist = new Uint32Array(256);
+    let count = 0;
+    const step = Math.max(1, Math.floor(rows / 400));
+    for (let y = 0; y < rows; y += step) {
+      for (let x = 0; x < cols - 2; x += 3) {
+        const p = (y * cols + x) * 3 + 1;
+        if (data[p] < 200 || data[p + 6] < 200) continue;
+        hist[Math.abs(data[p] - data[p + 6])] += 1;
+        count += 1;
+      }
+    }
+    let seen = 0;
+    for (let v = 0; v < 256; v += 1) {
+      seen += hist[v];
+      if (seen * 2 >= count) return v;
+    }
+    return 0;
+  }
+
   /**
    * 조명 균일화 + 대비 보정 + 약한 선명화 (original | document | color | bw)
    * 입력 Mat을 보정한 새 RGBA Mat을 반환한다. 호출자가 반환된 Mat을 .delete() 해야 한다.
@@ -1553,12 +1609,14 @@
           return out;
         }
 
-        // 'document' 모드 (개선):
-        // 1) 과한 100% 배경 나눗셈 대신 72% 조명 평탄화 + 28% 원본 블렌딩으로 가는 글자·중간톤 손실 방지
-        // 2) 부드러운 대비 보정(1.12, -16)으로 배경은 깨끗하게, 작은 글자는 또렷하게
-        // 3) 약한 언샤프 마스크(amount=0.45, sigma=1.05)로 글자 획 선명화
+        // 'document' 모드: 종이는 희게, 그림자는 지우고, 글자·연필·도장 색은 남긴다.
+        // 1) 채널별 배경(종이+그림자) 밝기로 나눈다. 큰 검은 상자나 사진이 하얗게 날아가지 않게 배경에 하한을 둔다.
+        // 2) 잡음을 잰 뒤, 잡음이 많을 때만 약하게 고르고 선명화한다.
+        // 3) 종이 잡음 높이만큼만 흰색으로 올린다. 흐린 연필 글씨는 그 아래에 남는다.
         const channels = new cv.MatVector();
-        const enhancedChannels = new cv.MatVector();
+        const cleaned = new cv.MatVector();
+        const merged = new cv.Mat();
+        let sharp = null;
         try {
           cv.split(rgb, channels);
           for (let c = 0; c < 3; c += 1) {
@@ -1566,37 +1624,40 @@
             const chSmall = new cv.Mat();
             const chBg = new cv.Mat();
             const chNorm = new cv.Mat();
-            const chBlend = new cv.Mat();
             try {
               cv.resize(ch, chSmall, new cv.Size(bwW, bwH), 0, 0, cv.INTER_AREA);
               cv.morphologyEx(chSmall, chSmall, cv.MORPH_CLOSE, kernel);
-              cv.GaussianBlur(chSmall, chSmall, new cv.Size(13, 13), 0);
+              cv.GaussianBlur(chSmall, chSmall, new cv.Size(9, 9), 0);
+              const bright = Uint8Array.from(chSmall.data).sort()[Math.floor(chSmall.data.length * 0.9)];
+              const floor = Math.round(bright * 0.3);
+              for (let i = 0; i < chSmall.data.length; i += 1) if (chSmall.data[i] < floor) chSmall.data[i] = floor;
               cv.resize(chSmall, chBg, new cv.Size(ch.cols, ch.rows), 0, 0, cv.INTER_LINEAR);
               cv.divide(ch, chBg, chNorm, 255, cv.CV_8U);
-              cv.addWeighted(chNorm, 0.72, ch, 0.28, 0, chBlend);
-              chBlend.convertTo(chBlend, -1, 1.12, -16);
-              enhancedChannels.push_back(chBlend);
+              cleaned.push_back(chNorm);
             } finally {
               ch.delete();
               chSmall.delete();
               chBg.delete();
               chNorm.delete();
-              chBlend.delete();
             }
           }
-          const merged = new cv.Mat();
-          let sharp = null;
-          try {
-            cv.merge(enhancedChannels, merged);
-            sharp = applyUnsharpMask(cv, merged, 0.45, 1.05);
-            cv.cvtColor(sharp, out, cv.COLOR_RGB2RGBA);
-          } finally {
-            merged.delete();
-            if (sharp) sharp.delete();
-          }
+          cv.merge(cleaned, merged);
+          const noise = paperNoise(merged);
+          if (noise > 4) cv.GaussianBlur(merged, merged, new cv.Size(0, 0), Math.min(1.1, 0.45 + noise * 0.05), 0, cv.BORDER_REPLICATE);
+          sharp = applyUnsharpMask(cv, merged, 0.6, 1.2);
+          const white = 248 - Math.min(16, noise * 1.6);
+          const black = 28;
+          // 거듭제곱 곡선: 바탕은 희게 두고 흐린 연필·회색 글씨는 원본보다 진하게 한다. (이 OpenCV 빌드에는 LUT가 없다)
+          const curve = new Uint8Array(256);
+          for (let v = black + 1; v < 256; v += 1) curve[v] = Math.round(255 * Math.min(1, (v - black) / (white - black)) ** 1.6);
+          const px = sharp.data;
+          for (let i = 0; i < px.length; i += 1) px[i] = curve[px[i]];
+          cv.cvtColor(sharp, out, cv.COLOR_RGB2RGBA);
         } finally {
           channels.delete();
-          enhancedChannels.delete();
+          cleaned.delete();
+          merged.delete();
+          if (sharp) sharp.delete();
         }
         return out;
       } finally {
@@ -2394,6 +2455,7 @@
   // v11 연속 자동 촬영용 페이지 지문·정지·전환 판정 (64×64 고역 통과 상관 + 8×8 블록 움직임)
   const PAGE_SIG_SIZE = 64;
   const PAGE_BLOCK_GRID = 8;
+  const COLOR_MOVE_MAX = 40; // 64×64칸 가운데 이만큼 넘게 움직이면 손이 지나가는 것으로 본다
 
   function boxBlurSeparable(src, size, radius) {
     const tmp = new Float32Array(size * size);
@@ -2450,6 +2512,7 @@
   const INK_H = 672;
   const INK_BLOCK = 32;
   const PAGE_MIN_CHANGED = 6;
+  const LAYOUT_DIFFERENT = 0.3; // 실제 영상: 같은 장 0.40 이상, 다른 장 0.12 이하
   const LINE_RUN = 60;
   const CORR = 0.65;
 
@@ -2646,22 +2709,86 @@
   }
 
   // 화면 픽셀과 문서 네 모서리에서 페이지 지문을 만든다. 앱과 시험이 같은 함수를 쓴다.
+  /** 종이 색을 기준으로 색이 있는 칸(손, 소매, 색 인쇄)을 표시한다. 회색 그림자와 검은 글자는 빠진다. */
+  function buildColorMask(rgba, w, h, corners) {
+    const n = PAGE_SIG_SIZE;
+    const map = unitToQuad(corners);
+    const rgb = new Uint8Array(n * n * 3);
+    const hist = [0, 1, 2].map(() => new Uint16Array(256));
+    for (let y = 0; y < n; y += 1) {
+      for (let x = 0; x < n; x += 1) {
+        const q = map(0.02 + (0.96 * x) / (n - 1), 0.02 + (0.96 * y) / (n - 1));
+        const px = Math.max(1, Math.min(w - 2, Math.round(q.x)));
+        const py = Math.max(1, Math.min(h - 2, Math.round(q.y)));
+        for (let c = 0; c < 3; c += 1) {
+          // 5점 평균으로 압축 잡음을 줄인다
+          const i = (py * w + px) * 4 + c;
+          const v = (rgba[i] + rgba[i - 4] + rgba[i + 4] + rgba[i - w * 4] + rgba[i + w * 4]) / 5;
+          rgb[(y * n + x) * 3 + c] = v;
+          hist[c][v | 0] += 1;
+        }
+      }
+    }
+    const paper = hist.map((bins) => {
+      let left = n * n * 0.25;
+      let v = 255;
+      while (v > 1 && (left -= bins[v]) > 0) v -= 1;
+      return v;
+    });
+    const mask = new Uint8Array(n * n);
+    for (let i = 0; i < n * n; i += 1) {
+      const a = rgb[i * 3] / paper[0];
+      const b = rgb[i * 3 + 1] / paper[1];
+      const c = rgb[i * 3 + 2] / paper[2];
+      if (Math.max(a, b, c) - Math.min(a, b, c) > 0.2) mask[i] = 1;
+    }
+    return mask;
+  }
+
+  /** 색이 있는 영역 가운데 자리를 옮긴 칸 수. 1칸(약 1.5%) 어긋남은 모서리 오차로 보고 뺀다. */
+  function movedColorCells(a, b) {
+    if (!a.color || !b.color) return 0;
+    const n = PAGE_SIG_SIZE;
+    const missing = (from, to) => {
+      let count = 0;
+      for (let y = 1; y < n - 1; y += 1) {
+        for (let x = 1; x < n - 1; x += 1) {
+          const i = y * n + x;
+          if (!from[i]) continue;
+          if (!(to[i] || to[i - 1] || to[i + 1] || to[i - n] || to[i + n]
+            || to[i - n - 1] || to[i - n + 1] || to[i + n - 1] || to[i + n + 1])) count += 1;
+        }
+      }
+      return count;
+    };
+    return missing(a.color, b.color) + missing(b.color, a.color);
+  }
+
   function fingerprintPixels(rgba, w, h, corners) {
     const [tl, tr, br, bl] = corners;
     const n = PAGE_SIG_SIZE;
     const lum = new Float32Array(n * n);
-    for (let y = 0; y < n; y += 1) {
-      const v = 0.07 + (0.86 * y) / (n - 1);
+    // 칸마다 5×5점을 평균한다. 한 점만 뽑으면 줄이 촘촘한 양식에서 모서리가 조금만 흔들려도 글줄과 여백이 뒤바뀐다.
+    const sub = 5;
+    const m = n * sub;
+    for (let y = 0; y < m; y += 1) {
+      const v = 0.07 + (0.86 * ((y + 0.5) / sub - 0.5)) / (n - 1);
       const lx = tl.x * (1 - v) + bl.x * v;
       const ly = tl.y * (1 - v) + bl.y * v;
       const rx = tr.x * (1 - v) + br.x * v;
       const ry = tr.y * (1 - v) + br.y * v;
-      for (let x = 0; x < n; x += 1) {
-        const u = 0.07 + (0.86 * x) / (n - 1);
-        lum[y * n + x] = sampleLum(rgba, w, h, lx * (1 - u) + rx * u, ly * (1 - u) + ry * u);
+      const row = ((y / sub) | 0) * n;
+      for (let x = 0; x < m; x += 1) {
+        const u = 0.07 + (0.86 * ((x + 0.5) / sub - 0.5)) / (n - 1);
+        const px = Math.max(0, Math.min(w - 1, Math.round(lx + (rx - lx) * u)));
+        const py = Math.max(0, Math.min(h - 1, Math.round(ly + (ry - ly) * u)));
+        const i = (py * w + px) * 4;
+        lum[row + ((x / sub) | 0)] += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
       }
     }
+    for (let i = 0; i < lum.length; i += 1) lum[i] /= sub * sub;
     const signature = buildPageSignature(lum, n, corners);
+    signature.color = buildColorMask(rgba, w, h, corners);
     // 내용 비교용 지도는 비교할 때 처음 한 번만 만든다(매 화면 계산하지 않는다).
     let ink = null;
     Object.defineProperty(signature, 'ink', {
@@ -2687,7 +2814,7 @@
 
   function measurePageMotion(previous, current) {
     if (!previous || !current || !previous.blurred || !current.blurred) {
-      return { mean: Infinity, bigBlocks: PAGE_BLOCK_GRID * PAGE_BLOCK_GRID, still: false };
+      return { mean: Infinity, bigBlocks: PAGE_BLOCK_GRID * PAGE_BLOCK_GRID, still: false, slight: false };
     }
     const n = current.size || PAGE_SIG_SIZE;
     const step = Math.max(4, Math.floor(n / PAGE_BLOCK_GRID));
@@ -2695,45 +2822,110 @@
     const count = PAGE_BLOCK_GRID * PAGE_BLOCK_GRID;
     const a = previous.blurred;
     const b = current.blurred;
-    const diffs = new Float32Array(count);
-    let bestMean = Infinity;
-    let bestBig = count;
-
-    // ±1px(약 1.6%) 이동 보정으로 글자·표가 빽빽한 문서의 미세 손떨림은 정지로 인정하고 손·넘김 움직임만 걸러낸다.
-    for (let dy = -1; dy <= 1; dy += 1) {
-      for (let dx = -1; dx <= 1; dx += 1) {
-        let k = 0;
-        for (let by = 0; by < PAGE_BLOCK_GRID; by += 1) {
-          const y = by * step + half;
-          const rowA = y * n;
-          const rowB = (y + dy) * n + dx;
-          for (let bx = 0; bx < PAGE_BLOCK_GRID; bx += 1) {
-            const x = bx * step + half;
-            diffs[k] = b[rowB + x] - a[rowA + x];
-            k += 1;
-          }
-        }
-        const sorted = diffs.slice().sort();
-        const median = sorted[count >> 1];
-        let sumAbs = 0;
-        let bigBlocks = 0;
-        for (let i = 0; i < count; i += 1) {
-          const d = Math.abs(diffs[i] - median);
-          sumAbs += d;
-          if (d >= 9) bigBlocks += 1;
-        }
-        const mean = sumAbs / count;
-        if (mean < bestMean) {
-          bestMean = mean;
-          bestBig = bigBlocks;
+    // 전체 밝기 변화(자동 노출)는 빼고 비교한다.
+    const shift = new Float32Array(count);
+    for (let k = 0; k < count; k += 1) {
+      const i = ((k / PAGE_BLOCK_GRID) | 0) * step * n + half * n + (k % PAGE_BLOCK_GRID) * step + half;
+      shift[k] = b[i] - a[i];
+    }
+    const gain = shift.sort()[count >> 1];
+    // 칸마다 상대 화면의 주변 ±1px(약 1.6%) 밝기 범위에 들면 같은 것으로 본다. 모서리 좌표가 조금 흔들려도
+    // 그림·표처럼 대비가 큰 문서를 움직임으로 보지 않고, 손이나 넘김처럼 밝기가 범위를 벗어나는 변화만 센다.
+    const outside = (from, to, i, offset) => {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let dy = -n; dy <= n; dy += n) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const v = to[i + dy + dx];
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
         }
       }
+      const v = from[i] + offset;
+      return Math.max(0, lo - v, v - hi);
+    };
+    let sum = 0;
+    let bigBlocks = 0;
+    for (let k = 0; k < count; k += 1) {
+      const i = ((k / PAGE_BLOCK_GRID) | 0) * step * n + half * n + (k % PAGE_BLOCK_GRID) * step + half;
+      const d = Math.max(outside(a, b, i, gain), outside(b, a, i, -gain));
+      sum += d;
+      if (d >= 9) bigBlocks += 1;
     }
-    return { mean: bestMean, bigBlocks: bestBig, still: bestMean <= 3.5 && bestBig <= 5 };
+    const mean = sum / count;
+    const moved = movedColorCells(previous, current);
+    const handMoving = moved > COLOR_MOVE_MAX;
+    return {
+      mean,
+      bigBlocks,
+      moved,
+      still: mean <= 3.5 && bigBlocks <= 5 && !handMoving,
+      // 순간적인 흐림이나 모서리 흔들림 정도의 약한 어긋남. 손이나 넘김은 변화가 더 크다.
+      slight: mean <= 7 && bigBlocks <= 16 && !handMoving,
+    };
   }
 
   function isPageStill(previous, current) {
     return measurePageMotion(previous, current).still;
+  }
+
+  /** 4배 줄인 두 문서의 전체 모양이 얼마나 같은지 (-1~1). 초점이 풀려도 같은 장이면 높게 나온다. */
+  function layoutCorrelation(a, b) {
+    const f = 4;
+    const w = INK_W / f;
+    const h = INK_H / f;
+    const shrink = (tone) => {
+      const out = new Float32Array(w * h);
+      for (let y = 0; y < INK_H; y += 1) {
+        for (let x = 0; x < INK_W; x += 1) out[((y / f) | 0) * w + ((x / f) | 0)] += tone[y * INK_W + x];
+      }
+      return out;
+    };
+    const p = shrink(a.tone);
+    const q = shrink(b.tone);
+    const R = 3;
+    let best = -1;
+    for (let dy = -R; dy <= R; dy += 1) {
+      for (let dx = -R; dx <= R; dx += 1) {
+        let pp = 0;
+        let qq = 0;
+        let pq = 0;
+        for (let y = R; y < h - R; y += 1) {
+          for (let x = R; x < w - R; x += 1) {
+            const u = p[y * w + x];
+            const v = q[(y + dy) * w + x + dx];
+            pp += u * u;
+            qq += v * v;
+            pq += u * v;
+          }
+        }
+        best = Math.max(best, pq / Math.sqrt(pp * qq + 1e-9));
+      }
+    }
+    return best;
+  }
+
+  /** 같은 자리 획의 세기 비 b/a (칸별 중앙값). 1보다 많이 작으면 b가, 많이 크면 a가 흐리다. */
+  function strokeRatio(a, b) {
+    const energy = (tone, bx, by) => {
+      let e = 0;
+      for (let y = by; y < by + INK_BLOCK; y += 1) {
+        for (let i = y * INK_W + bx; i < y * INK_W + bx + INK_BLOCK; i += 1) {
+          e += (tone[i + 1] - tone[i]) ** 2 + (tone[i + INK_W] - tone[i]) ** 2;
+        }
+      }
+      return e;
+    };
+    const ratios = [];
+    for (let by = INK_BLOCK / 2; by + INK_BLOCK < INK_H; by += INK_BLOCK) {
+      for (let bx = INK_BLOCK / 2; bx + INK_BLOCK < INK_W; bx += INK_BLOCK) {
+        const ea = energy(a.tone, bx, by);
+        const eb = energy(b.tone, bx, by);
+        if (Math.max(ea, eb) > INK_BLOCK * INK_BLOCK * 8) ratios.push(eb / Math.max(ea, 1));
+      }
+    }
+    ratios.sort((x, y) => x - y);
+    return ratios.length ? ratios[ratios.length >> 1] : 1;
   }
 
   function isDifferentPage(previous, current, diagonal, options) {
@@ -2742,9 +2934,15 @@
     // v12: 화면 속 위치·크기가 달라진 것만으로는 새 장으로 보지 않고 내용으로만 정한다.
     if (previous.ink && current.ink) {
       const { changed, inked } = comparePageInk(previous.ink, current.ink);
+      if (changed < PAGE_MIN_CHANGED) return false;
+      // 전체 모양이 전혀 다르면 초점과 상관없이 새 장이다.
+      if (layoutCorrelation(previous.ink, current.ink) < LAYOUT_DIFFERENT) return true;
+      // 모양이 비슷한데 한쪽만 흐리면 같은 장도 글자가 달라 보인다. 초점이 맞을 때까지 판정하지 않는다.
+      const ratio = strokeRatio(previous.ink, current.ink);
+      if (ratio < 0.6 || ratio > 1.8) return false;
       // 넘김이 없었으면 손가락·그림자 같은 부분 가림을 새 장으로 보지 않도록 더 많은 칸을 요구한다.
       if (afterFlip) return changed >= Math.max(PAGE_MIN_CHANGED, Math.ceil(inked * 0.05));
-      return changed >= Math.max(PAGE_MIN_CHANGED * 2, Math.ceil(inked * 0.2));
+      return changed >= Math.max(PAGE_MIN_CHANGED * 2, Math.ceil(inked * 0.4));
     }
     const n = current.size || PAGE_SIG_SIZE;
 

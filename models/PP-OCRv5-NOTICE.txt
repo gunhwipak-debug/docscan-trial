@@ -1,0 +1,7 @@
+PP-OCRv5 mobile (글줄 검출, 한국어 글자 인식) — PaddlePaddle / PaddleOCR
+라이선스: Apache-2.0 (전문은 DocAligner-LICENSE.txt 와 같음)
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx
+https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx
+ppocrv5_korean_dict.txt 는 인식 모델 inference.yml 의 character_dict 를 줄마다 하나씩 옮긴 파일이다. 모델은 바꾸지 않았다.
+
+js/pdf-builder.js 의 빈 글꼴(GlyphLessFont)은 Tesseract OCR 의 pdf.ttf (Apache-2.0)이다.

@@ -1,87 +1,98 @@
 /**
- * 선택형 온디바이스 한국어+영어 OCR 검색 가능 PDF 생성기
- * - 사용자가 [OCR ON]을 켰을 때만 같은 정적 호스트의 tesseract.js + pdf-lib + tessdata를 지연 로드한다.
- * - 모든 OCR 계산은 폰 브라우저 내부(WASM)에서만 실행되며 사진은 외부로 전송되지 않는다.
+ * 선택형 온디바이스 한국어+영어 OCR 검색 가능 PDF 생성기 (PP-OCRv5 mobile)
+ * - 사용자가 [OCR ON]을 켰을 때만 워커와 모델(약 18MB, 처음 한 번)을 불러온다.
+ * - 모든 OCR 계산은 폰 브라우저 안(WASM)에서만 실행되며 사진은 밖으로 보내지 않는다.
+ * - 저장한 사진(JPEG)은 다시 압축하지 않고, 보이지 않는 글자층만 얹는다.
  */
 (function (global) {
   'use strict';
 
-  let scriptsLoaded = false;
-  let workerPromise = null;
+  // 이 시간 동안 워커가 아무 소식도 없으면 멈춘 것으로 본다. 첫 내려받기는 느린 망을 고려한다.
+  const LOAD_TIMEOUT_MS = 180000;
+  const STEP_TIMEOUT_MS = 60000;
+  const cache = new WeakMap(); // 같은 장을 다시 저장할 때 재사용
 
-  function loadScriptOnce(src) {
+  function openWorker() {
+    const worker = new Worker('./js/ocr-worker.mjs', { type: 'module' });
+    const call = (message, transfer, doneType, timeoutMs, onProgress) =>
+      new Promise((resolve, reject) => {
+        let timer;
+        const finish = (fn, value) => {
+          clearTimeout(timer);
+          worker.onmessage = null;
+          worker.onerror = null;
+          fn(value);
+        };
+        const arm = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => finish(reject, new Error('OCR 응답 시간 초과')), timeoutMs);
+        };
+        worker.onerror = (e) => finish(reject, new Error(e.message || 'OCR 워커 오류'));
+        worker.onmessage = ({ data }) => {
+          if (data.type === 'progress') {
+            arm();
+            if (onProgress) onProgress(data.ratio);
+          } else if (data.type === 'error') finish(reject, new Error(data.message));
+          else if (data.type === doneType) finish(resolve, data);
+        };
+        arm();
+        worker.postMessage(message, transfer);
+      });
+    return {
+      init: () => call({ type: 'init' }, [], 'ready', LOAD_TIMEOUT_MS),
+      run: (img, onProgress) =>
+        call({ type: 'run', pixels: img.data.buffer, width: img.width, height: img.height }, [img.data.buffer], 'result', STEP_TIMEOUT_MS, onProgress),
+      close: () => worker.terminate(),
+    };
+  }
+
+  function decode(blob) {
     return new Promise((resolve, reject) => {
-      const existing = document.querySelector(`script[data-lazy-src="${src}"]`);
-      if (existing) {
-        if (existing.dataset.loaded === '1') return resolve();
-        existing.addEventListener('load', () => resolve(), { once: true });
-        existing.addEventListener('error', () => reject(new Error(`스크립트 로드 실패: ${src}`)), { once: true });
-        return;
-      }
-      const s = document.createElement('script');
-      s.src = src;
-      s.dataset.lazySrc = src;
-      s.onload = () => {
-        s.dataset.loaded = '1';
-        resolve();
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0);
+        URL.revokeObjectURL(url);
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        canvas.width = canvas.height = 0;
+        resolve(pixels);
       };
-      s.onerror = () => reject(new Error(`스크립트 로드 실패: ${src}`));
-      document.head.appendChild(s);
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('이미지를 불러오지 못했습니다.'));
+      };
+      img.src = url;
     });
   }
 
-  function resolveBaseUrl() {
-    return new URL('./', window.location.href).href;
-  }
-
-  async function ensureOcrReady(onProgress) {
-    if (!scriptsLoaded) {
-      if (onProgress) onProgress('OCR 엔진 불러오는 중...');
-      await loadScriptOnce('./lib/tesseract.min.js');
-      await loadScriptOnce('./lib/pdf-lib.min.js');
-      scriptsLoaded = true;
+  async function recognizePages(blobs, onProgress) {
+    const say = onProgress || (() => {});
+    if (blobs.some((b) => !cache.has(b))) {
+      say('글자 인식 모델 준비 중 (처음 한 번 약 18MB)...');
+      const worker = openWorker();
+      try {
+        await worker.init();
+        for (let i = 0; i < blobs.length; i += 1) {
+          if (cache.has(blobs[i])) continue;
+          const label = (ratio) => say(`글자 인식 중 ${i + 1}/${blobs.length}쪽 · ${Math.round(ratio * 100)}%`);
+          label(0);
+          cache.set(blobs[i], await worker.run(await decode(blobs[i]), label));
+        }
+      } finally {
+        // 아이폰 메모리를 돌려주기 위해 저장할 때마다 닫는다. 모델 파일은 캐시에 남는다.
+        worker.close();
+      }
     }
-    if (!workerPromise) {
-      if (onProgress) onProgress('한국어·영어 OCR 모델 준비 중 (최초 1회)...');
-      const base = resolveBaseUrl();
-      workerPromise = global.Tesseract.createWorker(['kor', 'eng'], 1, {
-        workerPath: `${base}lib/worker.min.js`,
-        corePath: `${base}lib`,
-        langPath: `${base}tessdata`,
-        gzip: true,
-        logger: () => {},
-      }).catch((err) => {
-        workerPromise = null;
-        throw err;
-      });
-    }
-    return workerPromise;
+    return blobs.map((b) => cache.get(b));
   }
 
   async function buildSearchablePdfBlob(blobs, onProgress) {
-    const worker = await ensureOcrReady(onProgress);
-    const { PDFDocument } = global.PDFLib;
-    const mergedDoc = await PDFDocument.create();
-    mergedDoc.setTitle('docscan');
-    mergedDoc.setCreator('docscan (on-device Tesseract OCR)');
-
-    for (let i = 0; i < blobs.length; i += 1) {
-      if (onProgress) onProgress(`온디바이스 OCR 처리 중 (${i + 1}/${blobs.length}쪽)...`);
-      const { data } = await worker.recognize(
-        blobs[i],
-        { pdfTitle: 'docscan' },
-        { text: true, pdf: true }
-      );
-      const singlePdfBytes = Uint8Array.from(data.pdf);
-      const singleDoc = await PDFDocument.load(singlePdfBytes);
-      const copied = await mergedDoc.copyPages(singleDoc, singleDoc.getPageIndices());
-      for (const page of copied) {
-        mergedDoc.addPage(page);
-      }
-    }
-
-    const bytes = await mergedDoc.save();
-    return new Blob([bytes], { type: 'application/pdf' });
+    const results = await recognizePages(blobs, onProgress);
+    return global.DocScanPdfBuilder.buildPdfBlobFromJpegBlobs(blobs, results.map((r) => r.lines));
   }
 
   global.DocScanBrowserOcr = {

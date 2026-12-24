@@ -593,14 +593,14 @@
           : '준비됨';
     const isTracking = state.uiPhase === 'tracking';
     if (ml.ready) {
-      cvStatus.textContent = `${phaseLabel} · T2 ML`;
+      cvStatus.textContent = `${phaseLabel} · T3 ML`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     } else if (!ml.failed && ml.worker) {
-      cvStatus.textContent = state.cvReady ? '모델 받는 중 · T2' : '로딩...';
+      cvStatus.textContent = state.cvReady ? '모델 받는 중 · T3' : '로딩...';
       cvStatus.classList.remove('ok', 'tracking-pill');
     } else if (state.cvReady) {
-      cvStatus.textContent = `${phaseLabel} · T2 기본`;
+      cvStatus.textContent = `${phaseLabel} · T3 기본`;
       cvStatus.classList.toggle('tracking-pill', isTracking);
       cvStatus.classList.toggle('ok', !isTracking);
     }
@@ -695,6 +695,38 @@
     });
   }
 
+  /**
+   * 저장할 프레임에서 모서리를 다시 찾는다. 화면의 테두리는 0.1~0.3초 전 위치라 손이 움직이면 어긋난다.
+   * 못 찾거나 화면의 테두리와 크게 다르면 null (화면의 테두리를 그대로 쓴다).
+   */
+  async function detectOnCapture(canvas, corners) {
+    if (!ml.ready || !ml.worker) return null;
+    const region = getVisibleVideoRegion();
+    const scale = Math.min(1, 640 / Math.max(region.srcW, region.srcH));
+    const w = Math.max(1, Math.round(region.srcW * scale));
+    const h = Math.max(1, Math.round(region.srcH * scale));
+    const probe = makeCanvas(w, h);
+    const ctx = probe.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(canvas, region.srcX, region.srcY, region.srcW, region.srcH, 0, 0, w, h);
+    const pixels = ctx.getImageData(0, 0, w, h).data.buffer;
+    const id = ++ml.reqId;
+    try {
+      const { local, gate } = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingRenders.delete(id);
+          reject(new Error('모서리 재확인 시간 초과'));
+        }, 1500);
+        pendingRenders.set(id, { resolve, reject, timer });
+        ml.worker.postMessage({ type: 'infer', id, w, h, frame: { srcW: region.srcW, srcH: region.srcH, scale }, pixels }, [pixels]);
+      });
+      if (!local || gate.clippedCorners) return null;
+      const found = local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY }));
+      return window.DocScanEngine.quadIoU(found, corners) >= 0.8 ? found : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   function markMlFailed(reason) {
     if (ml.failed) return;
     ml.failed = true;
@@ -765,6 +797,11 @@
           ml.busy = false;
           ml.pending = null;
         }
+      } else if (msg.type === 'result' && pendingRenders.has(msg.id)) {
+        const pending = pendingRenders.get(msg.id);
+        pendingRenders.delete(msg.id);
+        clearTimeout(pending.timer);
+        pending.resolve(msg);
       } else if (msg.type === 'result') {
         if (!ml.pending || ml.pending.id !== msg.id) return;
         const pendingInfo = ml.pending;
@@ -774,6 +811,11 @@
         ml.lastMs = msg.ms;
         lastPostMs = msg.postMs;
         handleMlResult(msg, pendingInfo);
+      } else if (msg.type === 'error' && pendingRenders.has(msg.id)) {
+        const pending = pendingRenders.get(msg.id);
+        pendingRenders.delete(msg.id);
+        clearTimeout(pending.timer);
+        pending.reject(new Error(msg.message));
       } else if (msg.type === 'error') {
         clearTimeout(loadTimeout);
         if (!ml.ready) markMlFailed(msg.message);
@@ -823,12 +865,24 @@
   let prevPageSig = null;
   let settleAnchorSig = null;
   let pageSettledSince = null;
+  let stillSlips = 0;
+  let lostSince = null;
   let sawPageFlip = false;
   // 장을 지운 뒤에는 종이를 한 번 치웠다가 놓으면 같은 장도 다시 자동 촬영한다.
   let retakeAllowed = false;
   let comparedAt = 0;
   // "새 장" 판정이 0.3초 간격으로 두 번 이어져야 찍는다. 옮기는 도중의 한 번 판정으로 중복 촬영하지 않는다.
   let differentVotes = 0;
+  // 촬영을 앞둔 동안의 선명도 기록 [{ t, v }]
+  let focusLog = [];
+
+  /** 초점이 맞는 중(선명도가 오르는 중)이거나 방금보다 흐려졌으면 조금 기다린다. 0.6초가 지나면 그냥 찍는다. */
+  function isFocusSettled(value, now) {
+    focusLog.push({ t: now, v: value });
+    if (now - focusLog[0].t >= 600) return true;
+    if (focusLog.length < 2) return false;
+    return value <= focusLog[focusLog.length - 2].v * 1.3 && value >= Math.max(...focusLog.map((f) => f.v)) * 0.5;
+  }
 
   function resetPageWaitState(clearCaptured) {
     if (clearCaptured) {
@@ -841,9 +895,11 @@
     differentVotes = 0;
     settleAnchorSig = null;
     pageSettledSince = null;
+    stillSlips = 0;
+    focusLog = [];
   }
 
-  function fingerprintPage(source, corners) {
+  function snapPage(source) {
     const srcW = source.videoWidth || source.width;
     const srcH = source.videoHeight || source.height;
     const scale = Math.min(1, 960 / Math.max(srcW, srcH));
@@ -855,6 +911,13 @@
     }
     pageCtx.imageSmoothingQuality = 'high';
     pageCtx.drawImage(source, 0, 0, w, h);
+    return scale;
+  }
+
+  // source가 null이면 snapPage로 남겨 둔 화면(모델이 본 화면)을 쓴다.
+  function fingerprintPage(source, corners) {
+    const scale = source ? snapPage(source) : Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+    const { width: w, height: h } = pageCanvas;
     const rgba = pageCtx.getImageData(0, 0, w, h).data;
     const local = corners.map((p) => ({ x: p.x * scale, y: p.y * scale }));
     const signature = window.DocScanEngine.fingerprintPixels(rgba, w, h, local);
@@ -882,9 +945,14 @@
     state.trackerState = nextTrackerState;
     state.lastClipped = clipped;
 
-    if (!isLocked || !fullCorners) {
-      if (capturedPage) sawPageFlip = true;
-      resetPageWaitState(false);
+    // 검출이 한두 번 빠진 것은 넘김이 아니다. 0.25초 넘게 놓쳤을 때만 넘김으로 보고 정지 시간을 다시 센다.
+    if (isLocked && fullCorners) lostSince = null;
+    else {
+      lostSince ??= now;
+      if (now - lostSince >= 250) {
+        if (capturedPage) sawPageFlip = true;
+        resetPageWaitState(false);
+      }
     }
     if (!show) {
       shutterBtn.classList.remove('ready');
@@ -906,38 +974,51 @@
       return;
     }
 
+    let isSharpEnough = true;
+    const checkFocus = () => {
+      try {
+        state.lastSharpness = measureSharpness(region, fullCorners || tracked.corners);
+      } catch (_) {
+        state.lastSharpness = 0;
+      }
+      isSharpEnough = isFocusSettled(state.lastSharpness, now) && state.lastSharpness >= 18;
+    };
+
     let signature = null;
     if (state.autoCapture) {
       if (isLocked && fullCorners && !state.capturing) {
-        signature = fingerprintPage(video, tracked.corners);
+        // 따라오는 테두리(tracked)는 손떨림보다 늦다. 모델이 본 화면과 그 화면의 모서리로 비교해야 종이가 멈춘 것을 안다.
+        signature = fingerprintPage(info.snapped ? null : video, fullCorners);
         const prevMotion = prevPageSig
           ? window.DocScanEngine.measurePageMotion(prevPageSig, signature)
-          : { still: false, bigBlocks: 0 };
-        const anchorStill = !settleAnchorSig || window.DocScanEngine.isPageStill(settleAnchorSig, signature);
+          : { still: false, slight: false, bigBlocks: 0 };
+        const anchorMotion = settleAnchorSig
+          ? window.DocScanEngine.measurePageMotion(settleAnchorSig, signature)
+          : { still: true, slight: true };
         if (
           capturedPage &&
-          (prevMotion.bigBlocks >= 10 || window.DocScanEngine.measurePageMotion(capturedPage, signature).bigBlocks >= 14)
+          (prevMotion.bigBlocks >= 14 || window.DocScanEngine.measurePageMotion(capturedPage, signature).bigBlocks >= 18)
         ) {
           sawPageFlip = true;
         }
-        if (prevMotion.still && anchorStill) {
+        if (prevMotion.still && anchorMotion.still) {
+          stillSlips = 0;
           if (pageSettledSince === null) {
             pageSettledSince = now;
             settleAnchorSig = signature;
           }
+        } else if (pageSettledSince !== null && stillSlips === 0 && prevMotion.slight && anchorMotion.slight) {
+          // 약한 어긋남 한 번으로 정지 시간을 처음부터 다시 세지 않는다.
+          stillSlips = 1;
         } else {
+          stillSlips = 0;
           pageSettledSince = null;
           settleAnchorSig = signature;
         }
         prevPageSig = signature;
       }
       if (capturedPage) {
-        // 폰이나 종이를 옮긴 직후에는 추적 모서리가 늦게 따라온다. 그 좌표로 비교하면 같은 장이 달라 보인다.
-        const caughtUp = fullCorners && fullCorners.every(
-          (p, i) => Math.hypot(p.x - tracked.corners[i].x, p.y - tracked.corners[i].y) <= Math.hypot(region.srcW, region.srcH) * 0.015
-        );
-        const settled = signature && caughtUp && pageSettledSince !== null && now - pageSettledSince >= 450;
-        if (!caughtUp) comparedAt = 0;
+        const settled = signature && pageSettledSince !== null && now - pageSettledSince >= 450;
         // 내용 비교는 무거우므로 0.3초에 한 번만 한다.
         if (settled && now - comparedAt >= 300) {
           comparedAt = now;
@@ -945,26 +1026,21 @@
             afterFlip: sawPageFlip,
           });
           differentVotes = different ? differentVotes + 1 : 0;
+          if (!different) focusLog = [];
         }
+        if (differentVotes >= 1) checkFocus();
         // 0.45초 정지를 이미 확인했으므로 새 장이면 바로 찍는다. 더 기다리면 손떨림에 정지가 풀려 놓친다.
         if (!(settled && differentVotes >= 2)) {
           requestHint(isLocked ? 'locked' : 'tracking', '새 페이지를 기다리는 중', now);
           return;
         }
-      } else if (isLocked && (pageSettledSince === null || now - pageSettledSince < 300)) {
-        requestHint('locked', '잠금됨 · 잠시 고정하면 자동 촬영', now);
-        return;
+      } else if (isLocked) {
+        if (pageSettledSince !== null) checkFocus();
+        if (pageSettledSince === null || now - pageSettledSince < 300) {
+          requestHint('locked', '잠금됨 · 잠시 고정하면 자동 촬영', now);
+          return;
+        }
       }
-    }
-
-    let isSharpEnough = true;
-    if (isLocked && state.autoCapture) {
-      try {
-        state.lastSharpness = measureSharpness(region, tracked.corners);
-      } catch (_) {
-        state.lastSharpness = 0;
-      }
-      isSharpEnough = state.lastSharpness >= 18;
     }
 
     if (isLocked) {
@@ -1003,7 +1079,7 @@
     state.lastMlProb = prob;
     state.lastGateReason = gate.reason;
     const fullCorners = local ? local.map((p) => ({ x: p.x + region.srcX, y: p.y + region.srcY })) : null;
-    applyDetection(state.mlTracker, fullCorners, region, gate);
+    applyDetection(state.mlTracker, fullCorners, region, { ...gate, snapped: pendingInfo.snapped });
     updateDiagOverlay();
   }
 
@@ -1028,7 +1104,9 @@
     const id = ++ml.reqId;
     ml.busy = true;
     ml.sentAt = now;
-    ml.pending = { id, region: { ...region } };
+    const snapped = state.autoCapture && (state.isLocked || state.stableRatio >= 0.5);
+    if (snapped) snapPage(video);
+    ml.pending = { id, region: { ...region }, snapped };
     const msg = { type: 'infer', id, w, h, frame: { srcW: region.srcW, srcH: region.srcH, scale } };
     if (ml.canTransferVideoFrame) {
       let videoFrame;
@@ -1173,6 +1251,7 @@
       if (!fullCanvas) return;
 
       triggerSilentFeedback();
+      if (corners) corners = (await detectOnCapture(fullCanvas, corners)) || corners;
 
       if (!corners && state.cvReady) {
         const scale = Math.min(1, 640 / Math.max(fullCanvas.width, fullCanvas.height));
@@ -1301,9 +1380,16 @@
         let pdfBlob;
         if (state.ocrEnabled) {
           setBusyButton(saveBtn, true, 'OCR 중…');
-          pdfBlob = await window.DocScanBrowserOcr.buildSearchablePdfBlob(blobs, (msg) => {
-            hintBanner.textContent = msg;
-          });
+          try {
+            pdfBlob = await window.DocScanBrowserOcr.buildSearchablePdfBlob(blobs, (msg) => {
+              hintBanner.textContent = msg;
+              saveBtn.lastChild.textContent = msg.includes('%') ? `OCR ${msg.split('· ')[1]}` : 'OCR 중…';
+            });
+          } catch (err) {
+            // 글자 인식이 안 돼도 스캔은 저장할 수 있어야 한다.
+            showToast(`글자 인식 실패 · 일반 PDF로 저장합니다 (${err.message})`);
+            pdfBlob = await window.DocScanPdfBuilder.buildPdfBlobFromJpegBlobs(blobs);
+          }
         } else {
           setBusyButton(saveBtn, true, 'PDF 중…');
           pdfBlob = await window.DocScanPdfBuilder.buildPdfBlobFromJpegBlobs(blobs);
@@ -2061,6 +2147,8 @@
     updateSaveUi(false);
     showToast('보정을 다시 켰습니다. 다음 촬영부터 적용합니다');
   });
+  // 저장 공간이 부족할 때 브라우저가 스캔한 장을 먼저 지우지 않게 요청한다.
+  navigator.storage?.persist?.().catch(() => {});
   waitForOpenCV();
   initMlDetector();
   if (!ml.failed) {

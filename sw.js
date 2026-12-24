@@ -1,6 +1,6 @@
 // 시험판 캐시는 'docscan-trial-' 로 시작하고, 이 이름의 옛 캐시만 지운다(원래 앱 캐시는 건드리지 않음).
 const CACHE_PREFIX = 'docscan-trial-';
-const CACHE_NAME = `${CACHE_PREFIX}t2`;
+const CACHE_NAME = `${CACHE_PREFIX}t3`;
 const CORE_SHELL = [
   './',
   './index.html',
@@ -9,6 +9,8 @@ const CORE_SHELL = [
   './js/pdf-builder.js',
   './js/store.js',
   './js/ocr-browser.js',
+  './js/ocr-core.mjs',
+  './js/ocr-worker.mjs',
   './js/trial-refine.js',
   './js/app.js',
   './js/ml-infer.mjs',
